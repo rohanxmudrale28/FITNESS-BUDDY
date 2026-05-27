@@ -1,8 +1,3 @@
-# 🏋️ FITNESS BUDDY
-### Your Personal Home Workout Coach
-**Team: Rohan, Arhaan & Dhruv**
-
----
 
 ## What is Fitness Buddy?
 A computer vision-based fitness coach that tracks your workouts **in real-time** using just your webcam. No gym membership. No trainer. No excuses.
@@ -105,4 +100,4 @@ python fitness_buddy.py
 
 ---
 
-*Built for Interpersonal Skills course presentation. Inspired by Rohan's original curl counter project.*
+Inspired by Rohan's original curl counter project
