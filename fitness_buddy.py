@@ -1,521 +1,284 @@
 """
-╔══════════════════════════════════════════╗
-║         FITNESS BUDDY  🏋️               ║
-║   Your Personal Home Workout Coach      ║
-║   Team: Rohan, Arhaan & Dhruv           ║
-╚══════════════════════════════════════════╝
+FITNESS BUDDY - Home Workout Coach
+Team: Rohan, Arhaan & Dhruv
 
-No gym needed. No trainer needed. Just you, your camera, and FitnessBuddy!
+Requirements:
+  pip install mediapipe opencv-python numpy
 
-Uses:
-  - MediaPipe Pose for joint detection
-  - Rule-based angle math for form checking
-  - pyttsx3 for voice coaching
-  - OpenCV for display
+Also needs pose_landmarker.task in the same folder.
+Download it once with:
+  curl -L "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task" -o pose_landmarker.task
 
-Run: python fitness_buddy.py
+Controls:
+  D = next exercise
+  A = previous exercise
+  R = reset counter
+  Q = quit
 """
+
+import os, sys, time, subprocess, platform
+os.environ["OMP_NUM_THREADS"] = "1"
 
 import cv2
 import numpy as np
-import subprocess
-import platform
-import time
-import sys
-import os
-import os
-os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
-os.environ["MEDIAPIPE_DISABLE_GPU"] = "1"
-
-# Fix macOS threading crash
-os.environ["OMP_NUM_THREADS"] = "1"
-os.environ["MEDIAPIPE_DISABLE_GPU"] = "1"
-
-# Explicit mediapipe imports for 0.10.30+ compatibility
 import mediapipe as mp
-import mediapipe as mp
+from mediapipe.tasks.python.core.base_options import BaseOptions
+from mediapipe.tasks.python.vision import PoseLandmarker, PoseLandmarkerOptions, RunningMode
+from mediapipe.tasks.python.vision.pose_landmarker import PoseLandmark
 
-mp_pose_module = mp.solutions.pose
-mp_drawing_module = mp.solutions.drawing_utils
-PoseLandmark = mp.solutions.pose.PoseLandmark
+# ── MODEL CHECK ──────────────────────────────
+MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pose_landmarker.task")
 
-# ──────────────────────────────────────────────
-#  VOICE ENGINE  (non-blocking)
-# ──────────────────────────────────────────────
+if not os.path.exists(MODEL_PATH):
+    print("\n ERROR: Missing model file: pose_landmarker.task")
+    print("\nRun this command in your FitnessBuddy folder:")
+    print('  curl -L "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task" -o pose_landmarker.task')
+    print("\nThen run:  python fitness_buddy.py\n")
+    sys.exit(1)
+
+# ── VOICE ────────────────────────────────────
 class VoiceCoach:
-    """
-    Voice coach — no threading at all to avoid macOS mutex crash.
-    Uses subprocess.Popen (fire-and-forget) on macOS.
-    Uses pyttsx3 on Windows/Linux.
-    """
     def __init__(self):
-        self._is_mac = platform.system() == 'Darwin'
-        self._last_spoken = {}
-        self._cooldown = 3.0
-        self._proc = None  # track current say process
+        self._mac  = platform.system() == "Darwin"
+        self._last = {}
+        self._proc = None
 
-    def speak(self, text, key=None, cooldown=None):
-        cd = cooldown if cooldown is not None else self._cooldown
+    def speak(self, text, key=None, cooldown=3.0):
+        k   = key or text
         now = time.time()
-        k = key or text
-        if now - self._last_spoken.get(k, 0) < cd:
+        if now - self._last.get(k, 0) < cooldown:
             return
-        self._last_spoken[k] = now
-
+        self._last[k] = now
         try:
-            if self._is_mac:
-                # Kill previous utterance if still running
+            if self._mac:
                 if self._proc and self._proc.poll() is None:
                     self._proc.terminate()
-                # Fire-and-forget: does NOT block the main thread
                 self._proc = subprocess.Popen(
-                    ['say', '-r', '175', text],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL
-                )
-            else:
-                # Windows / Linux
-                try:
-                    import pyttsx3
-                    engine = pyttsx3.init()
-                    engine.setProperty('rate', 165)
-                    engine.say(text)
-                    engine.runAndWait()
-                    engine.stop()
-                except Exception:
-                    pass
+                    ["say", "-r", "175", text],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
 
-
-# ──────────────────────────────────────────────
-#  MATH HELPERS
-# ──────────────────────────────────────────────
-def calc_angle(a, b, c):
-    """Angle at point B formed by A-B-C (in degrees)."""
+# ── MATH ─────────────────────────────────────
+def angle(a, b, c):
     a, b, c = np.array(a), np.array(b), np.array(c)
-    ba = a - b
-    bc = c - b
-    cosine = np.dot(ba, bc) / (np.linalg.norm(ba) * np.linalg.norm(bc) + 1e-6)
-    cosine = np.clip(cosine, -1.0, 1.0)
-    return np.degrees(np.arccos(cosine))
+    ba, bc  = a - b, c - b
+    cos = np.dot(ba, bc) / (np.linalg.norm(ba) * np.linalg.norm(bc) + 1e-6)
+    return float(np.degrees(np.arccos(np.clip(cos, -1, 1))))
 
-def get_landmark(lm_list, idx, w, h):
-    """Return (x, y) in pixel coords."""
-    lm = lm_list[idx]
+def px(lms, idx, w, h):
+    lm = lms[idx]
     return int(lm.x * w), int(lm.y * h)
 
+# ── DRAWING ───────────────────────────────────
+G=(0,220,100); R=(50,50,220); Y=(0,210,255); W=(240,240,240); AC=(0,140,255)
 
-# ──────────────────────────────────────────────
-#  DRAWING HELPERS
-# ──────────────────────────────────────────────
-BG_COLOR   = (15, 15, 25)
-GREEN      = (0, 230, 100)
-RED        = (0, 60, 220)
-YELLOW     = (0, 200, 240)
-WHITE      = (240, 240, 240)
-ACCENT     = (255, 140, 0)
-PANEL_BG   = (30, 30, 45)
+def put(f, s, pos, sz=0.65, col=W, th=2):
+    cv2.putText(f, s, pos, cv2.FONT_HERSHEY_SIMPLEX, sz, (0,0,0), th+2)
+    cv2.putText(f, s, pos, cv2.FONT_HERSHEY_SIMPLEX, sz, col, th)
 
-def draw_panel(frame, x, y, w, h, color=PANEL_BG, alpha=0.7):
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (x, y), (x+w, y+h), color, -1)
-    cv2.addWeighted(overlay, alpha, frame, 1-alpha, 0, frame)
-    cv2.rectangle(frame, (x, y), (x+w, y+h), ACCENT, 1)
+def panel(f, x, y, w, h, col=(25,25,40), a=0.75):
+    ov = f.copy()
+    cv2.rectangle(ov,(x,y),(x+w,y+h),col,-1)
 
-def draw_text(frame, text, pos, size=0.7, color=WHITE, thickness=2, font=cv2.FONT_HERSHEY_SIMPLEX):
-    cv2.putText(frame, text, pos, font, size, (0,0,0), thickness+2)
-    cv2.putText(frame, text, pos, font, size, color, thickness)
+    
+    cv2.addWeighted(ov,a,f,1-a,0,f)
+    cv2.rectangle(f,(x,y),(x+w,y+h),AC,1)
 
-def draw_progress_bar(frame, x, y, w, h, pct, color=GREEN):
-    cv2.rectangle(frame, (x, y), (x+w, y+h), (50,50,70), -1)
-    fill = int(w * pct)
-    cv2.rectangle(frame, (x, y), (x+fill, y+h), color, -1)
-    cv2.rectangle(frame, (x, y), (x+w, y+h), WHITE, 1)
+def bar(f, x, y, w, h, pct, col=G):
+    cv2.rectangle(f,(x,y),(x+w,y+h),(40,40,60),-1)
+    cv2.rectangle(f,(x,y),(x+int(w*pct),y+h),col,-1)
+    cv2.rectangle(f,(x,y),(x+w,y+h),W,1)
 
-def draw_angle_arc(frame, center, angle, color=GREEN):
-    cv2.circle(frame, center, 18, color, -1)
-    draw_text(frame, f"{int(angle)}", (center[0]-14, center[1]+5), 0.45, (0,0,0), 1)
+SKEL = [
+    (PoseLandmark.LEFT_SHOULDER, PoseLandmark.RIGHT_SHOULDER),
+    (PoseLandmark.LEFT_SHOULDER, PoseLandmark.LEFT_ELBOW),
+    (PoseLandmark.LEFT_ELBOW,    PoseLandmark.LEFT_WRIST),
+    (PoseLandmark.RIGHT_SHOULDER,PoseLandmark.RIGHT_ELBOW),
+    (PoseLandmark.RIGHT_ELBOW,   PoseLandmark.RIGHT_WRIST),
+    (PoseLandmark.LEFT_SHOULDER, PoseLandmark.LEFT_HIP),
+    (PoseLandmark.RIGHT_SHOULDER,PoseLandmark.RIGHT_HIP),
+    (PoseLandmark.LEFT_HIP,      PoseLandmark.RIGHT_HIP),
+    (PoseLandmark.LEFT_HIP,      PoseLandmark.LEFT_KNEE),
+    (PoseLandmark.LEFT_KNEE,     PoseLandmark.LEFT_ANKLE),
+    (PoseLandmark.RIGHT_HIP,     PoseLandmark.RIGHT_KNEE),
+    (PoseLandmark.RIGHT_KNEE,    PoseLandmark.RIGHT_ANKLE),
+]
 
+def draw_skeleton(f, lms, w, h):
+    for ai, bi in SKEL:
+        cv2.line(f, px(lms,ai,w,h), px(lms,bi,w,h), W, 2)
+    for lm in lms:
+        cv2.circle(f,(int(lm.x*w),int(lm.y*h)),4,AC,-1)
 
-# ──────────────────────────────────────────────
-#  EXERCISE ANALYZERS  (pure rule-based math)
-# ──────────────────────────────────────────────
-
-class BicepCurlAnalyzer:
-    """
-    Tracks elbow angle to count bicep curls.
-    DOWN  = arm extended  (angle > 155°)
-    UP    = arm curled    (angle < 45°)
-    Form rules:
-      - Elbow should not drift forward (shoulder-elbow-wrist alignment)
-      - Full extension required at bottom
-    """
-    def __init__(self, side='right'):
-        self.side = side
-        self.count = 0
-        self.stage = 'down'
-        self.form_issues = []
-
-    def analyze(self, lm, w, h, voice):
-        mp_pose = PoseLandmark
-        if self.side == 'right':
-            shoulder = get_landmark(lm, mp_pose.RIGHT_SHOULDER.value, w, h)
-            elbow    = get_landmark(lm, mp_pose.RIGHT_ELBOW.value, w, h)
-            wrist    = get_landmark(lm, mp_pose.RIGHT_WRIST.value, w, h)
-            hip      = get_landmark(lm, mp_pose.RIGHT_HIP.value, w, h)
-        else:
-            shoulder = get_landmark(lm, mp_pose.LEFT_SHOULDER.value, w, h)
-            elbow    = get_landmark(lm, mp_pose.LEFT_ELBOW.value, w, h)
-            wrist    = get_landmark(lm, mp_pose.LEFT_WRIST.value, w, h)
-            hip      = get_landmark(lm, mp_pose.LEFT_HIP.value, w, h)
-
-        elbow_angle = calc_angle(shoulder, elbow, wrist)
-        # Torso lean check
-        torso_angle = calc_angle(shoulder, hip, (hip[0], hip[1]-100))
-
-        self.form_issues = []
-
-        # Count logic
-        if elbow_angle > 155:
-            self.stage = 'down'
-        if elbow_angle < 45 and self.stage == 'down':
-            self.stage = 'up'
-            self.count += 1
-            voice.speak(f"{self.count}", key=f"curl_count_{self.count}", cooldown=0)
-
-        # Form feedback
-        if self.stage == 'down' and elbow_angle > 175:
-            pass  # perfect extension
-        elif self.stage == 'down' and elbow_angle < 140:
-            self.form_issues.append("Fully extend arm!")
-            voice.speak("Fully extend your arm at the bottom", key="curl_extend", cooldown=4)
-
-        # Elbow drift: elbow should stay near torso (x close to shoulder x)
-        elbow_drift = abs(elbow[0] - shoulder[0])
-        if elbow_drift > w * 0.12:
-            self.form_issues.append("Keep elbow tucked!")
-            voice.speak("Keep your elbow tucked in", key="curl_elbow", cooldown=4)
-
-        pct = max(0, min(1, (160 - elbow_angle) / 120))
-        return elbow_angle, elbow, wrist, pct, self.form_issues
-
+# ── ANALYZERS ─────────────────────────────────
+class CurlAnalyzer:
+    def __init__(self): self.count=0; self.stage="down"; self.issues=[]
+    def run(self, lms, w, h, voice):
+        sh=px(lms,PoseLandmark.RIGHT_SHOULDER,w,h)
+        el=px(lms,PoseLandmark.RIGHT_ELBOW,w,h)
+        wr=px(lms,PoseLandmark.RIGHT_WRIST,w,h)
+        a=angle(sh,el,wr); self.issues=[]
+        if a>155: self.stage="down"
+        if a<45 and self.stage=="down":
+            self.stage="up"; self.count+=1
+            voice.speak(str(self.count),key=f"c{self.count}",cooldown=0)
+        if self.stage=="down" and a<140:
+            self.issues.append("Fully extend arm!")
+            voice.speak("Extend your arm",key="ce",cooldown=4)
+        if abs(el[0]-sh[0])>w*0.12:
+            self.issues.append("Keep elbow tucked!")
+            voice.speak("Elbow tucked in",key="ct",cooldown=4)
+        return a, el, max(0,min(1,(160-a)/120))
 
 class SquatAnalyzer:
-    """
-    Tracks knee angle to count squats.
-    STANDING = knee angle > 160°
-    SQUAT    = knee angle < 90°
-    Form rules:
-      - Knee should not go beyond toes (knee x vs ankle x)
-      - Back should stay relatively upright (hip-shoulder angle)
-      - Depth: thighs must be at least parallel (knee angle ≤ 90°)
-    """
-    def __init__(self):
-        self.count = 0
-        self.stage = 'up'
-        self.form_issues = []
-
-    def analyze(self, lm, w, h, voice):
-        mp_pose = PoseLandmark
-        # Use right side landmarks
-        hip    = get_landmark(lm, mp_pose.RIGHT_HIP.value, w, h)
-        knee   = get_landmark(lm, mp_pose.RIGHT_KNEE.value, w, h)
-        ankle  = get_landmark(lm, mp_pose.RIGHT_ANKLE.value, w, h)
-        shoulder = get_landmark(lm, mp_pose.RIGHT_SHOULDER.value, w, h)
-
-        knee_angle = calc_angle(hip, knee, ankle)
-        back_angle = calc_angle(hip, shoulder, (shoulder[0], shoulder[1]-100))
-
-        self.form_issues = []
-
-        # Count logic
-        if knee_angle > 160:
-            self.stage = 'up'
-        if knee_angle < 90 and self.stage == 'up':
-            self.stage = 'down'
-            self.count += 1
-            voice.speak(f"{self.count}", key=f"squat_count_{self.count}", cooldown=0)
-
-        # Form: knee over toes
-        knee_over_toes = knee[0] - ankle[0]  # positive = knee forward of ankle
-        if knee_over_toes > w * 0.07:
-            self.form_issues.append("Knee past toes! Push hips back")
-            voice.speak("Push your hips back, knee past toes", key="squat_knee", cooldown=4)
-
-        # Form: back angle (lean)
-        if back_angle < 55:
-            self.form_issues.append("Chest up! Don't lean too far")
-            voice.speak("Keep your chest up", key="squat_back", cooldown=4)
-
-        # Depth encouragement
-        if self.stage == 'up' and 90 < knee_angle < 130:
-            self.form_issues.append("Go deeper! Aim for 90°")
-            voice.speak("Go lower for a full squat", key="squat_depth", cooldown=5)
-
-        pct = max(0, min(1, (160 - knee_angle) / 80))
-        return knee_angle, knee, ankle, pct, self.form_issues
-
+    def __init__(self): self.count=0; self.stage="up"; self.issues=[]
+    def run(self, lms, w, h, voice):
+        hi=px(lms,PoseLandmark.RIGHT_HIP,w,h)
+        kn=px(lms,PoseLandmark.RIGHT_KNEE,w,h)
+        an=px(lms,PoseLandmark.RIGHT_ANKLE,w,h)
+        sh=px(lms,PoseLandmark.RIGHT_SHOULDER,w,h)
+        a=angle(hi,kn,an); ba=angle(hi,sh,(sh[0],sh[1]-100)); self.issues=[]
+        if a>160: self.stage="up"
+        if a<90 and self.stage=="up":
+            self.stage="down"; self.count+=1
+            voice.speak(str(self.count),key=f"s{self.count}",cooldown=0)
+        if (kn[0]-an[0])>w*0.07:
+            self.issues.append("Knee past toes!")
+            voice.speak("Push hips back",key="sk",cooldown=4)
+        if ba<55:
+            self.issues.append("Chest up!")
+            voice.speak("Chest up",key="sb",cooldown=4)
+        if self.stage=="up" and 90<a<130:
+            self.issues.append("Go deeper!")
+            voice.speak("Go lower",key="sd",cooldown=5)
+        return a, kn, max(0,min(1,(160-a)/80))
 
 class PushupAnalyzer:
-    """
-    Tracks elbow angle to count push-ups (camera from side).
-    Also works front-facing by tracking shoulder-elbow-wrist.
-    DOWN = elbow angle < 90°
-    UP   = elbow angle > 155°
-    Form rules:
-      - Body must be straight (hip sag or raise)
-      - Full extension at top
-      - Chest near ground at bottom
-    """
-    def __init__(self):
-        self.count = 0
-        self.stage = 'up'
-        self.form_issues = []
+    def __init__(self): self.count=0; self.stage="up"; self.issues=[]
+    def run(self, lms, w, h, voice):
+        sh=px(lms,PoseLandmark.RIGHT_SHOULDER,w,h)
+        el=px(lms,PoseLandmark.RIGHT_ELBOW,w,h)
+        wr=px(lms,PoseLandmark.RIGHT_WRIST,w,h)
+        hi=px(lms,PoseLandmark.RIGHT_HIP,w,h)
+        ak=px(lms,PoseLandmark.RIGHT_ANKLE,w,h)
+        a=angle(sh,el,wr); ba=angle(sh,hi,ak); self.issues=[]
+        if a>155: self.stage="up"
+        if a<90 and self.stage=="up":
+            self.stage="down"; self.count+=1
+            voice.speak(str(self.count),key=f"p{self.count}",cooldown=0)
+        if ba<155:
+            self.issues.append("Don't sag hips!")
+            voice.speak("Straight body",key="pb",cooldown=4)
+        if self.stage=="up" and a<145:
+            self.issues.append("Fully extend arms!")
+            voice.speak("Lock arms",key="pe",cooldown=4)
+        return a, el, max(0,min(1,(160-a)/80))
 
-    def analyze(self, lm, w, h, voice):
-        mp_pose = PoseLandmark
-        shoulder = get_landmark(lm, mp_pose.RIGHT_SHOULDER.value, w, h)
-        elbow    = get_landmark(lm, mp_pose.RIGHT_ELBOW.value, w, h)
-        wrist    = get_landmark(lm, mp_pose.RIGHT_WRIST.value, w, h)
-        hip      = get_landmark(lm, mp_pose.RIGHT_HIP.value, w, h)
-        ankle    = get_landmark(lm, mp_pose.RIGHT_ANKLE.value, w, h)
-
-        elbow_angle = calc_angle(shoulder, elbow, wrist)
-        # Body alignment: shoulder-hip-ankle should be ~180°
-        body_angle = calc_angle(shoulder, hip, ankle)
-
-        self.form_issues = []
-
-        # Count logic
-        if elbow_angle > 155:
-            self.stage = 'up'
-        if elbow_angle < 90 and self.stage == 'up':
-            self.stage = 'down'
-            self.count += 1
-            voice.speak(f"{self.count}", key=f"push_count_{self.count}", cooldown=0)
-
-        # Form: body straight
-        if body_angle < 155:
-            self.form_issues.append("Keep body straight! Don't sag hips")
-            voice.speak("Keep your body in a straight line", key="push_body", cooldown=4)
-        if body_angle > 200:
-            self.form_issues.append("Lower your hips!")
-            voice.speak("Lower your hips", key="push_hips", cooldown=4)
-
-        # Form: full extension
-        if self.stage == 'up' and elbow_angle < 145:
-            self.form_issues.append("Fully extend arms at top!")
-            voice.speak("Lock your arms at the top", key="push_extend", cooldown=4)
-
-        pct = max(0, min(1, (160 - elbow_angle) / 80))
-        return elbow_angle, elbow, wrist, pct, self.form_issues
-
-
-# ──────────────────────────────────────────────
-#  MAIN APP
-# ──────────────────────────────────────────────
-
+# ── MAIN ──────────────────────────────────────
 class FitnessBuddy:
-    EXERCISES = ['bicep_curl', 'squat', 'pushup']
-    NAMES     = ['💪 BICEP CURL', '🏋 SQUAT', '👊 PUSH-UP']
+    EX=["curl","squat","pushup"]; NAMES=["BICEP CURL","SQUAT","PUSH-UP"]
+    TIPS={
+        "curl":  ["Stand straight","Curl to chin level","Slow on way down","Keep elbow still"],
+        "squat": ["Feet shoulder width","Toes slightly out","Look forward","Weight on heels"],
+        "pushup":["Hands shoulder wide","Body like a plank","Lower chest to ground","Elbows 45 deg"],
+    }
 
     def __init__(self):
-        self.voice    = VoiceCoach()
-        self.mp_pose  = mp_pose_module
-        self.mp_draw  = mp_drawing_module
-        self.pose     = mp_pose_module.Pose(
-            min_detection_confidence=0.6,
-            min_tracking_confidence=0.6
+        self.voice=VoiceCoach(); self.ei=0
+        self.az={"curl":CurlAnalyzer(),"squat":SquatAnalyzer(),"pushup":PushupAnalyzer()}
+        self.tip_t=time.time(); self.tip_i=0; self.t0=time.time()
+        self._result=None
+        opts=PoseLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=MODEL_PATH),
+            running_mode=RunningMode.LIVE_STREAM,
+            result_callback=lambda r,i,t: setattr(self,'_result',r),
+            min_pose_detection_confidence=0.6,
+            min_pose_presence_confidence=0.6,
+            min_tracking_confidence=0.6,
         )
-        self.ex_idx   = 0
-        self.analyzers = {
-            'bicep_curl': BicepCurlAnalyzer('right'),
-            'squat'     : SquatAnalyzer(),
-            'pushup'    : PushupAnalyzer()
-        }
-        self.tips = {
-            'bicep_curl': ["Stand straight", "Curl to chin level", "Slow on the way down", "Keep elbow still"],
-            'squat'     : ["Feet shoulder width", "Toes slightly out", "Look forward", "Weight on heels"],
-            'pushup'    : ["Hands shoulder wide", "Body like a plank", "Lower chest to ground", "Elbows at 45°"],
-        }
-        self.tip_timer = time.time()
-        self.tip_idx   = 0
-        self.session_start = time.time()
-
-    def current_exercise(self):
-        return self.EXERCISES[self.ex_idx]
-
-    def switch_exercise(self, direction=1):
-        self.ex_idx = (self.ex_idx + direction) % len(self.EXERCISES)
-        name = self.NAMES[self.ex_idx]
-        self.voice.speak(f"Switching to {name.split()[-1]}", cooldown=0)
-
-    def reset_current(self):
-        ex = self.current_exercise()
-        if ex == 'bicep_curl':
-            self.analyzers['bicep_curl'] = BicepCurlAnalyzer('right')
-        elif ex == 'squat':
-            self.analyzers['squat'] = SquatAnalyzer()
-        elif ex == 'pushup':
-            self.analyzers['pushup'] = PushupAnalyzer()
-        self.voice.speak("Counter reset", cooldown=0)
-
-    def draw_hud(self, frame, count, stage, pct, form_issues, angle, ex_name):
-        h, w = frame.shape[:2]
-
-        # ── Left panel: exercise name + count ──
-        draw_panel(frame, 10, 10, 230, 130)
-        draw_text(frame, ex_name, (20, 40), 0.6, ACCENT, 2)
-        draw_text(frame, str(count), (20, 110), 3.0, GREEN if not form_issues else RED, 4)
-
-        # ── Right panel: stage + angle ──
-        draw_panel(frame, w-170, 10, 160, 90)
-        draw_text(frame, f"STAGE: {stage.upper()}", (w-165, 40), 0.55, WHITE)
-        draw_text(frame, f"ANGLE: {int(angle)}", (w-165, 75), 0.55, YELLOW)
-
-        # ── Progress bar ──
-        bar_y = h - 60
-        draw_text(frame, "RANGE", (10, bar_y - 8), 0.5, WHITE)
-        draw_progress_bar(frame, 10, bar_y, w-20, 20, pct, GREEN if pct < 0.85 else ACCENT)
-
-        # ── Form feedback ──
-        if form_issues:
-            draw_panel(frame, 10, 150, 320, 30 + 28*len(form_issues), (20, 20, 60), 0.8)
-            draw_text(frame, "⚠ FORM ALERT", (20, 172), 0.55, RED, 2)
-            for i, issue in enumerate(form_issues[:3]):
-                draw_text(frame, f"  • {issue}", (20, 200 + i*28), 0.5, YELLOW)
-        else:
-            draw_panel(frame, 10, 150, 220, 35, (20, 50, 20), 0.8)
-            draw_text(frame, "✓ GREAT FORM!", (20, 175), 0.55, GREEN, 2)
-
-        # ── Rotating tip ──
-        tips = self.tips[self.current_exercise()]
-        if time.time() - self.tip_timer > 5:
-            self.tip_idx = (self.tip_idx + 1) % len(tips)
-            self.tip_timer = time.time()
-        draw_panel(frame, 10, h-100, 400, 35, PANEL_BG, 0.7)
-        draw_text(frame, f"TIP: {tips[self.tip_idx]}", (20, h-77), 0.5, WHITE)
-
-        # ── Session time ──
-        elapsed = int(time.time() - self.session_start)
-        mm, ss = divmod(elapsed, 60)
-        draw_panel(frame, w-140, h-50, 135, 38, PANEL_BG, 0.7)
-        draw_text(frame, f"⏱ {mm:02d}:{ss:02d}", (w-130, h-25), 0.6, ACCENT)
-
-        # ── Controls legend ──
-        legend = "[A/D] Switch  [R] Reset  [Q] Quit"
-        draw_text(frame, legend, (w//2-200, h-15), 0.45, (160,160,160), 1)
+        self.lmk=PoseLandmarker.create_from_options(opts)
 
     def run(self):
-        cap = cv2.VideoCapture(0)
-        if not cap.isOpened():
-            print("❌ Cannot open camera. Check connection.")
-            sys.exit(1)
+        cap=cv2.VideoCapture(0)
+        if not cap.isOpened(): print("Cannot open camera"); sys.exit(1)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH,960)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT,540)
+        self.voice.speak("Welcome to Fitness Buddy!",cooldown=0)
+        print("Controls: A/D = switch  R = reset  Q = quit\n")
 
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 960)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 540)
+        ts=0
+        while True:
+            ret,frame=cap.read()
+            if not ret: break
+            frame=cv2.flip(frame,1)
+            fh,fw=frame.shape[:2]
 
-        self.voice.speak("Welcome to Fitness Buddy! Let's work out!", cooldown=0)
-        time.sleep(1.5)
-        self.voice.speak("Starting with bicep curls. Press A or D to switch exercises.", cooldown=0)
+            mp_img=mp.Image(image_format=mp.ImageFormat.SRGB,
+                            data=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB))
+            ts+=33
+            self.lmk.detect_async(mp_img,ts)
 
-        print("\n" + "="*50)
-        print("  FITNESS BUDDY  🏋️  — Controls")
-        print("="*50)
-        print("  A  : Previous exercise")
-        print("  D  : Next exercise")
-        print("  R  : Reset counter")
-        print("  Q  : Quit")
-        print("="*50 + "\n")
+            ex=self.EX[self.ei]; name=self.NAMES[self.ei]; az=self.az[ex]
+            lms=None; ang=0; pct=0.0
 
-        while cap.isOpened():
-            ret, frame = cap.read()
-            if not ret:
-                break
-
-            frame = cv2.flip(frame, 1)
-            h, w  = frame.shape[:2]
-
-            # Dark background overlay for better visibility
-            overlay = np.zeros_like(frame)
-            cv2.addWeighted(overlay, 0.15, frame, 0.85, 0, frame)
-
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            results = self.pose.process(rgb)
-
-            angle  = 0
-            pct    = 0.0
-            issues = []
-            stage  = 'ready'
-
-            if results.pose_landmarks:
-                lm = results.pose_landmarks.landmark
-
-                # Draw skeleton
-                self.mp_draw.draw_landmarks(
-                    frame, results.pose_landmarks,
-                    mp_pose_module.POSE_CONNECTIONS,
-                    self.mp_draw.DrawingSpec(color=ACCENT, thickness=2, circle_radius=3),
-                    self.mp_draw.DrawingSpec(color=WHITE, thickness=2)
-                )
-
-                ex = self.current_exercise()
-                if ex == 'bicep_curl':
-                    angle, elbow, wrist, pct, issues = self.analyzers['bicep_curl'].analyze(lm, w, h, self.voice)
-                    stage = self.analyzers['bicep_curl'].stage
-                    count = self.analyzers['bicep_curl'].count
-                    draw_angle_arc(frame, elbow, angle, GREEN if not issues else RED)
-                elif ex == 'squat':
-                    angle, knee, ankle, pct, issues = self.analyzers['squat'].analyze(lm, w, h, self.voice)
-                    stage = self.analyzers['squat'].stage
-                    count = self.analyzers['squat'].count
-                    draw_angle_arc(frame, knee, angle, GREEN if not issues else RED)
-                elif ex == 'pushup':
-                    angle, elbow, wrist, pct, issues = self.analyzers['pushup'].analyze(lm, w, h, self.voice)
-                    stage = self.analyzers['pushup'].stage
-                    count = self.analyzers['pushup'].count
-                    draw_angle_arc(frame, elbow, angle, GREEN if not issues else RED)
+            if self._result and self._result.pose_landmarks:
+                lms=self._result.pose_landmarks[0]
+                draw_skeleton(frame,lms,fw,fh)
+                ang,joint,pct=az.run(lms,fw,fh,self.voice)
+                cv2.circle(frame,joint,18,G if not az.issues else R,-1)
+                put(frame,str(int(ang)),(joint[0]-14,joint[1]+6),0.45,(0,0,0),1)
             else:
-                ex    = self.current_exercise()
-                count = self.analyzers[ex].count
-                draw_panel(frame, w//2-150, h//2-30, 300, 55, (40,0,0), 0.85)
-                draw_text(frame, "No person detected!", (w//2-140, h//2+8), 0.7, RED, 2)
+                panel(frame,fw//2-180,fh//2-28,360,52,(40,0,0),0.85)
+                put(frame,"Stand in front of camera",(fw//2-170,fh//2+8),0.65,R)
 
-            self.draw_hud(frame, count, stage, pct, issues, angle, self.NAMES[self.ex_idx])
-            cv2.imshow("FITNESS BUDDY", frame)
+            # HUD
+            panel(frame,10,10,220,125)
+            put(frame,name,(20,38),0.6,AC,2)
+            put(frame,str(az.count),(20,108),3.0,G if not(lms and az.issues) else R,4)
 
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord('q') or key == 27:
-                break
-            elif key == ord('d'):
-                self.switch_exercise(1)
-            elif key == ord('a'):
-                self.switch_exercise(-1)
-            elif key == ord('r'):
-                self.reset_current()
+            panel(frame,fw-175,10,165,80)
+            put(frame,f"ANGLE: {int(ang)}",(fw-168,38),0.55,Y)
+            put(frame,f"STAGE: {az.stage.upper()}",(fw-168,72),0.55,W)
 
-        # Session summary
-        elapsed = int(time.time() - self.session_start)
-        mm, ss  = divmod(elapsed, 60)
-        bc = self.analyzers['bicep_curl'].count
-        sq = self.analyzers['squat'].count
-        pu = self.analyzers['pushup'].count
-        print(f"\n{'='*50}")
-        print(f"  SESSION COMPLETE  ⏱ {mm:02d}:{ss:02d}")
-        print(f"  💪 Bicep Curls : {bc}")
-        print(f"  🏋 Squats      : {sq}")
-        print(f"  👊 Push-ups    : {pu}")
-        print(f"{'='*50}\n")
-        self.voice.speak(
-            f"Great session! You did {bc} curls, {sq} squats, and {pu} push-ups. Amazing work!",
-            cooldown=0
-        )
-        time.sleep(3)
-        cap.release()
-        cv2.destroyAllWindows()
+            if lms:
+                if az.issues:
+                    panel(frame,10,145,340,30+28*len(az.issues[:3]),(30,0,30),0.85)
+                    put(frame,"FORM ALERT",(20,167),0.55,R,2)
+                    for i,iss in enumerate(az.issues[:3]):
+                        put(frame,f"  {iss}",(20,195+i*28),0.5,Y)
+                else:
+                    panel(frame,10,145,200,34,(0,30,0),0.85)
+                    put(frame,"GREAT FORM!",(20,170),0.55,G,2)
 
+            tips=self.TIPS[ex]
+            if time.time()-self.tip_t>5:
+                self.tip_i=(self.tip_i+1)%len(tips); self.tip_t=time.time()
+            panel(frame,10,fh-95,430,32,(25,25,40),0.7)
+            put(frame,f"TIP: {tips[self.tip_i]}",(18,fh-72),0.5,W)
 
-if __name__ == '__main__':
-    app = FitnessBuddy()
-    app.run()
+            bar(frame,10,fh-55,fw-20,18,pct,G)
+
+            mm,ss=divmod(int(time.time()-self.t0),60)
+            panel(frame,fw-145,fh-48,138,36,(25,25,40),0.7)
+            put(frame,f"{mm:02d}:{ss:02d}",(fw-130,fh-22),0.65,AC)
+
+            put(frame,"A/D:switch  R:reset  Q:quit",(fw//2-145,fh-12),0.42,(150,150,150),1)
+
+            cv2.imshow("FITNESS BUDDY",frame)
+            key=cv2.waitKey(1)&0xFF
+            if key in(ord('q'),27): break
+            elif key==ord('d'): self.ei=(self.ei+1)%3; self.voice.speak(self.NAMES[self.ei],cooldown=0)
+            elif key==ord('a'): self.ei=(self.ei-1)%3; self.voice.speak(self.NAMES[self.ei],cooldown=0)
+            elif key==ord('r'):
+                self.az[ex]=CurlAnalyzer() if ex=="curl" else SquatAnalyzer() if ex=="squat" else PushupAnalyzer()
+                self.voice.speak("Reset",cooldown=0)
+
+        bc=self.az["curl"].count; sq=self.az["squat"].count; pu=self.az["pushup"].count
+        mm,ss=divmod(int(time.time()-self.t0),60)
+        print(f"\n{'='*40}\n  Time: {mm:02d}:{ss:02d}\n  Curls: {bc}  Squats: {sq}  Pushups: {pu}\n{'='*40}\n")
+        self.voice.speak(f"Great session! {bc} curls, {sq} squats, {pu} pushups!",cooldown=0)
+        time.sleep(2); cap.release(); cv2.destroyAllWindows(); self.lmk.close()
+
+if __name__=="__main__":
+    FitnessBuddy().run()
